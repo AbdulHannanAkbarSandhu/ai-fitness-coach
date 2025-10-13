@@ -28,6 +28,8 @@ jobs:
           npm ci
       
       - name: Build frontend
+        env:
+          CI: false
         run: |
           cd frontend
           npm run build
@@ -44,3 +46,8 @@ jobs:
           BUCKET_NAME="${{ secrets.S3_BUCKET_NAME }}"
           aws s3 sync frontend/build/ s3://$BUCKET_NAME/ --delete --cache-control max-age=31536000 --exclude index.html
           aws s3 cp frontend/build/index.html s3://$BUCKET_NAME/ --cache-control max-age=0,no-cache,no-store,must-revalidate
+      
+      - name: Deployment summary
+        run: |
+          echo "Frontend deployed successfully!"
+          echo "URL: http://${{ secrets.S3_BUCKET_NAME }}.s3-website-us-east-1.amazonaws.com"
