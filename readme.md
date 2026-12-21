@@ -1,6 +1,6 @@
 # AI Fitness Coach
 
-A full-stack AI-powered fitness coaching application built with multi-agent architecture, vector database for semantic exercise search, and real-time chat capabilities.
+A full-stack AI-powered fitness coaching application built with multi-agent orchestration, retrieval-augmented exercise search, and a React/FastAPI interface. This repository is a production-oriented engineering project: authentication, evaluation, safety boundaries, and deployment behavior are documented explicitly rather than implied.
 
 ## Overview
 
@@ -95,6 +95,10 @@ Edit the `.env` file and add your API keys:
 ```
 OPENAI_API_KEY=your_openai_api_key_here
 SERP_API_KEY=your_serpapi_key_here
+JWT_SECRET_KEY=replace_with_a_long_random_secret
+JWT_TOKEN_EXPIRE_HOURS=72
+APP_ENV=development
+CORS_ALLOW_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 LOG_LEVEL=INFO
 ```
 
@@ -128,9 +132,7 @@ The application will open at `http://localhost:3000`
 
 ### Authentication
 
-**POST /auth/demo-token**
-- Description: Generate a demo JWT token for testing
-- Response: JWT access token
+The API requires a bearer token signed with `JWT_SECRET_KEY`. The repository does not expose a token-minting demo endpoint. Configure authentication through the environment or an upstream identity provider before connecting a client.
 
 ### Chat
 
@@ -214,7 +216,7 @@ ChromaDB is used for semantic exercise search. When a user searches for exercise
 
 ### Authentication
 
-The application uses JWT (JSON Web Tokens) for authentication. In the current implementation, a demo token endpoint is provided for testing purposes. For production use, implement proper user registration and login flows.
+The application uses JWT (JSON Web Tokens) for authenticated API access. `JWT_SECRET_KEY` is required and must contain at least 32 characters; the service fails fast instead of starting with a shared development secret. Configure `CORS_ALLOW_ORIGINS` as a comma-separated allowlist for the deployed frontend.
 
 ## Testing
 
@@ -261,11 +263,13 @@ black .
 
 ## Security
 
-- API keys are stored in environment variables
-- JWT tokens used for API authentication
-- CORS configured for web application origin
-- Input validation on all API endpoints
-- Rate limiting implemented on sensitive endpoints
+- API keys and signing secrets are loaded from environment variables.
+- JWT secrets are required at startup and are never logged.
+- CORS uses an explicit origin allowlist.
+- Authenticated endpoints validate that the path/request user matches the token subject.
+- Request schemas enforce bounded input sizes and search limits.
+- Rate limiting is applied to authenticated operations.
+- AI safety and quality are evaluated through the test/evaluation suite before release.
 
 ## Live Demo
 

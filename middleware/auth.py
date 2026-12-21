@@ -1,27 +1,40 @@
-# Copy the auth.py content we created earlier
-from fastapi import HTTPException, Depends
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-import jwt
+"""Authentication and in-process rate limiting for the API.
+
+The application intentionally fails fast when a JWT secret is missing or too
+short. A development fallback secret would make every installation share the
+same signing key and is unsafe even for a demo that is reachable over a
+network.
+"""
+
 import os
-from datetime import datetime, timedelta
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
+
+import jwt
+from fastapi import Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 security = HTTPBearer()
 
 class AuthManager:
     def __init__(self):
-        self.secret_key = os.getenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
+        self.secret_key = os.getenv("JWT_SECRET_KEY", "").strip()
+        if len(self.secret_key) < 32:
+            raise RuntimeError(
+                "JWT_SECRET_KEY must be configured with at least 32 characters"
+            )
         self.algorithm = "HS256"
-        self.token_expire_hours = 72
+        self.token_expire_hours = int(os.getenv("JWT_TOKEN_EXPIRE_HOURS", "72"))
         self.rate_limits = {}
     
     def create_access_token(self, user_id: str, additional_data: Dict = None) -> str:
-        expire = datetime.utcnow() + timedelta(hours=self.token_expire_hours)
+        now = datetime.now(timezone.utc)
+        expire = now + timedelta(hours=self.token_expire_hours)
         payload = {
             "user_id": user_id,
             "exp": expire,
-            "iat": datetime.utcnow(),
+            "iat": now,
             "type": "access"
         }
         if additional_data:
@@ -62,11 +75,15 @@ class AuthManager:
 
 
 
-# Initialize auth manager at module load time
-_auth_manager = AuthManager()
-print(f"AUTH MODULE LOADED: auth_manager secret starts with {_auth_manager.secret_key[:15]}")
+# The manager is initialized lazily after dotenv/configuration loading. The
+# application startup hook calls `get_auth_manager()` so a running service still
+# fails fast when the secret is absent.
+_auth_manager: Optional[AuthManager] = None
 
 def get_auth_manager():
+    global _auth_manager
+    if _auth_manager is None:
+        _auth_manager = AuthManager()
     return _auth_manager
 
 
@@ -74,7 +91,9 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)) 
     payload = get_auth_manager().verify_token(credentials.credentials)
     return payload["user_id"]
 
-def verify_token_optional(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[str]:
+def verify_token_optional(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> Optional[str]:
     if not credentials:
         return None
     try:
@@ -86,7 +105,3 @@ def verify_token_optional(credentials: Optional[HTTPAuthorizationCredentials] = 
 def check_rate_limit(user_id: str):
     if not get_auth_manager().check_rate_limit(user_id):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
-
-async def get_demo_token():
-    token = get_auth_manager().create_access_token("demo_user")
-    return {"access_token": token, "token_type": "bearer"}
