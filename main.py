@@ -1,22 +1,29 @@
 # main.py - FastAPI backend for AI Fitness Coach
-import os
-from dotenv import load_dotenv
-load_dotenv()
-
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import List, Dict, Any, Optional
-import asyncio
-import uvicorn
-from datetime import datetime
-import logging
 import json
-# Import our custom modules
-from middleware.auth import verify_token, verify_token_optional, check_rate_limit, get_demo_token
-from utils.error_handling import setup_logging, error_handler, log_requests, AppError, validate_user_input, validate_user_id
-from rag_system.core import FitnessRAGSystem
+import logging
+import os
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
 from agents.core import AgentOrchestrator
+from middleware.auth import check_rate_limit, get_auth_manager, verify_token
+from rag_system.core import FitnessRAGSystem
+from utils.error_handling import (
+    AppError,
+    error_handler,
+    log_requests,
+    setup_logging,
+    validate_user_id,
+    validate_user_input,
+)
+
+load_dotenv()
 
 # Setup logging after importing
 setup_logging(os.getenv("LOG_LEVEL", "INFO"))
@@ -35,13 +42,26 @@ app.add_exception_handler(AppError, error_handler.handle_app_error)
 app.add_exception_handler(HTTPException, error_handler.handle_http_exception)
 app.add_exception_handler(Exception, error_handler.handle_generic_exception)
 
-# Enable CORS for frontend integration
+# Enable CORS for explicitly configured frontend origins. A wildcard origin
+# combined with credentials would allow any website to make authenticated
+# browser requests to the API.
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ALLOW_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+if not cors_origins:
+    raise RuntimeError("CORS_ALLOW_ORIGINS must contain at least one origin")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
+    allow_origins=cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 app.middleware("http")(log_requests)
 # Global instances (will be initialized on startup)
@@ -55,6 +75,8 @@ async def startup_event():
     global rag_system, orchestrator
 
     logger.info("Initializing AI Fitness Coach system...")
+    # Validate security configuration before loading heavyweight components.
+    get_auth_manager()
 
     # Initialize RAG system
     logger.info("Setting up RAG system...")
@@ -89,9 +111,9 @@ async def startup_event():
     logger.info("System initialization completed!")
 # Pydantic models for API requests/responses
 class ChatRequest(BaseModel):
-    user_id: str
-    message: str
-    session_id: Optional[str] = None
+    user_id: str = Field(min_length=1, max_length=100)
+    message: str = Field(min_length=1, max_length=5000)
+    session_id: Optional[str] = Field(default=None, max_length=128)
 
 class ChatResponse(BaseModel):
     message: str
@@ -101,14 +123,14 @@ class ChatResponse(BaseModel):
     session_id: Optional[str] = None
 
 class WorkoutRequest(BaseModel):
-    user_id: str
-    duration_minutes: int
-    body_parts: List[str]
-    equipment: List[str]
-    difficulty: Optional[str] = "beginner"
+    user_id: str = Field(min_length=1, max_length=100)
+    duration_minutes: int = Field(ge=1, le=240)
+    body_parts: List[str] = Field(min_length=1, max_length=10)
+    equipment: List[str] = Field(default_factory=list, max_length=20)
+    difficulty: str = Field(default="beginner", min_length=1, max_length=32)
 class DailyWorkoutRequest(BaseModel):
-    user_id: str
-    message: str
+    user_id: str = Field(min_length=1, max_length=100)
+    message: str = Field(min_length=1, max_length=5000)
 
 class WorkoutResponse(BaseModel):
     exercises: List[Dict[str, Any]]
@@ -116,11 +138,11 @@ class WorkoutResponse(BaseModel):
     difficulty_level: str
 
 class UserProfile(BaseModel):
-    user_id: str
-    goal: str
-    experience: str
-    equipment: List[str]
-    restrictions: List[str]
+    user_id: str = Field(min_length=1, max_length=100)
+    goal: str = Field(min_length=1, max_length=100)
+    experience: str = Field(min_length=1, max_length=50)
+    equipment: List[str] = Field(default_factory=list, max_length=20)
+    restrictions: List[str] = Field(default_factory=list, max_length=20)
 
 # API Endpoints
 @app.get("/")
@@ -152,7 +174,8 @@ async def system_status():
     return {
         "system_name": "AI Fitness Coach - Multi-Agent System",
         "version": "1.0.0",
-        "status": "production_ready",
+        "status": "operational",
+        "environment": os.getenv("APP_ENV", "development"),
         **status,
         "components": {
             "rag_system": "online" if rag_system else "offline",
@@ -160,11 +183,6 @@ async def system_status():
             "orchestrator": "online" if orchestrator else "offline"
         }
     }
-@app.post("/auth/demo-token")
-async def demo_token():
-    """Get demo token for testing (remove in production)"""
-    return await get_demo_token()
-
 @app.get("/auth/verify")
 async def verify_auth(current_user: str = Depends(verify_token)):
     """Verify authentication token"""
@@ -217,9 +235,16 @@ async def chat_with_coach(request: ChatRequest, current_user: str = Depends(veri
         raise AppError("Error processing chat message", 500, "CHAT_PROCESSING_ERROR")
 
 @app.post("/workout-recommendation", response_model=WorkoutResponse)
-async def recommend_workout(request: WorkoutRequest):
+async def recommend_workout(
+    request: WorkoutRequest,
+    current_user: str = Depends(verify_token),
+):
     """Generate personalized workout recommendations"""
     try:
+        user_id = validate_user_id(request.user_id)
+        if user_id != current_user:
+            raise AppError("Access denied", 403, "ACCESS_DENIED")
+        check_rate_limit(current_user)
         if not rag_system:
             raise HTTPException(status_code=503, detail="System not ready")
 
@@ -245,40 +270,63 @@ async def recommend_workout(request: WorkoutRequest):
             difficulty_level=request.difficulty
         )
 
+    except AppError:
+        raise
     except Exception as e:
         logger.error(f"Workout recommendation error: {e}")
         raise HTTPException(status_code=500, detail="Error generating workout plan")
 
 @app.get("/user/{user_id}/profile", response_model=UserProfile)
-async def get_user_profile(user_id: str):
+async def get_user_profile(
+    user_id: str,
+    current_user: str = Depends(verify_token),
+):
     """Get user profile information"""
     try:
+        user_id = validate_user_id(user_id)
+        if user_id != current_user:
+            raise AppError("Access denied", 403, "ACCESS_DENIED")
         if not rag_system:
             raise HTTPException(status_code=503, detail="System not ready")
         
         profile_data = rag_system.user_db.get_user_profile(user_id)
         return UserProfile(**profile_data)
         
+    except AppError:
+        raise
     except Exception as e:
         logger.error(f"Profile retrieval error: {e}")
         raise HTTPException(status_code=500, detail="Error retrieving user profile")
 
 @app.put("/user/{user_id}/profile")
-async def update_user_profile(user_id: str, profile: UserProfile):
+async def update_user_profile(
+    user_id: str,
+    profile: UserProfile,
+    current_user: str = Depends(verify_token),
+):
     """Update user profile information"""
     try:
+        user_id = validate_user_id(user_id)
+        if user_id != current_user or profile.user_id != current_user:
+            raise AppError("Access denied", 403, "ACCESS_DENIED")
         if not rag_system:
             raise HTTPException(status_code=503, detail="System not ready")
         
         rag_system.user_db.update_user_profile(user_id, profile.dict())
         return {"message": "Profile updated successfully"}
         
+    except AppError:
+        raise
     except Exception as e:
         logger.error(f"Profile update error: {e}")
         raise HTTPException(status_code=500, detail="Error updating user profile")
 
 @app.get("/exercises/search")
-async def search_exercises(query: str, limit: int = 5):
+async def search_exercises(
+    query: str = Query(min_length=1, max_length=500),
+    limit: int = Query(default=5, ge=1, le=20),
+    current_user: str = Depends(verify_token),
+):
     """Search for exercises"""
     try:
         if not rag_system:
@@ -303,7 +351,11 @@ async def search_exercises(query: str, limit: int = 5):
         raise HTTPException(status_code=500, detail="Error searching exercises")
 
 @app.get("/nutrition/search")
-async def search_nutrition(query: str, limit: int = 3):
+async def search_nutrition(
+    query: str = Query(min_length=1, max_length=500),
+    limit: int = Query(default=3, ge=1, le=20),
+    current_user: str = Depends(verify_token),
+):
     """Search for nutrition information"""
     try:
         if not rag_system:
@@ -337,6 +389,10 @@ async def generate_daily_workout(
     try:
         user_id = validate_user_id(request.user_id)
         message = validate_user_input(request.message, max_length=5000)
+
+        if user_id != current_user:
+            raise AppError("Access denied", 403, "ACCESS_DENIED")
+        check_rate_limit(current_user)
 
         logger.info(f"Generating workout for user: {user_id}")
 
